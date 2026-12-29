@@ -1,0 +1,149 @@
+name: Build FrameForge Optimizer EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (for source-export ZIP fallback)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Locate, extract, or generate FrameForge source files
+        id: paths
+        run: |
+          $cs = Get-ChildItem -Recurse -Filter "FrameForgeOptimizer.cs" -File | Select-Object -First 1
+
+          if (-not $cs) {
+            $zips = Get-ChildItem -Recurse -Filter "*.zip" -File
+            foreach ($zip in $zips) {
+              $dest = Join-Path "extracted" $zip.BaseName
+              Write-Host "Extracting $($zip.FullName) ..."
+              Expand-Archive -Path $zip.FullName -DestinationPath $dest -Force
+            }
+            $cs = Get-ChildItem -Recurse -Filter "FrameForgeOptimizer.cs" -File | Select-Object -First 1
+          }
+
+          if (-not $cs) {
+            $genFile = Get-ChildItem -Recurse -Filter "suiteGenerators.ts" -File | Select-Object -First 1
+            if ($genFile) {
+              Write-Host "Gerando arquivos Windows direto do codigo-fonte ($($genFile.FullName))..."
+              $projectRoot = Split-Path -Parent (Split-Path -Parent $genFile.Directory.FullName)
+              $outDir = Join-Path $PWD "generated_suite"
+              New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+              $scriptPath = Join-Path $projectRoot "_ff_gen.ts"
+              @'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { createDefaultSuiteConfig } from './src/lib/suiteData.ts';
+          import { buildSuiteArchiveFiles } from './src/lib/suiteGenerators.ts';
+          import { generateFrameForgeIco } from './src/lib/icoGenerator.ts';
+
+          const outDir = process.env.FF_OUT_DIR!;
+          fs.mkdirSync(outDir, { recursive: true });
+          const files = buildSuiteArchiveFiles(createDefaultSuiteConfig());
+          for (const f of files) {
+            const full = path.join(outDir, f.path);
+            fs.mkdirSync(path.dirname(full), { recursive: true });
+            fs.writeFileSync(full, f.content, 'utf8');
+          }
+          fs.writeFileSync(path.join(outDir, 'frameforge.ico'), generateFrameForgeIco());
+          console.log('Generated ' + files.length + ' suite files + frameforge.ico');
+          '@ | Set-Content -Path $scriptPath -Encoding utf8
+
+              $env:FF_OUT_DIR = $outDir
+              Push-Location $projectRoot
+              npx --yes tsx $scriptPath
+              $genExit = $LASTEXITCODE
+              Pop-Location
+              Remove-Item $scriptPath -Force -ErrorAction SilentlyContinue
+              if ($genExit -ne 0) { exit $genExit }
+
+              $cs = Get-ChildItem -Path $outDir -Recurse -Filter "FrameForgeOptimizer.cs" -File | Select-Object -First 1
+            }
+          }
+
+          if (-not $cs) {
+            Write-Host "::error::Nao encontrei FrameForgeOptimizer.cs nem src/lib/suiteGenerators.ts no repositorio."
+            exit 1
+          }
+          $targetDir = $cs.Directory.FullName
+          "src=$targetDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build Native C# Suite EXE (csc.exe)
+        run: |
+          $src = "${{ steps.paths.outputs.src }}"
+          $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) {
+            $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\csc.exe"
+          }
+          $outExe = Join-Path $src "FrameForgeOptimizer.exe"
+          $argsList = @(
+            "/nologo",
+            "/target:winexe",
+            "/optimize+",
+            "/out:$outExe",
+            "/r:System.dll",
+            "/r:System.Core.dll",
+            "/r:System.Drawing.dll",
+            "/r:System.Windows.Forms.dll",
+            "/r:System.Management.dll"
+          )
+          $ico = Join-Path $src "frameforge.ico"
+          if (Test-Path $ico) { $argsList += "/win32icon:$ico" }
+          $manifest = Join-Path $src "app.manifest"
+          if (Test-Path $manifest) { $argsList += "/win32manifest:$manifest" }
+          $argsList += (Join-Path $src "FrameForgeOptimizer.cs")
+          & $csc @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package final Windows EXE ZIP
+        run: |
+          $src = "${{ steps.paths.outputs.src }}"
+          New-Item -ItemType Directory -Path "release" -Force | Out-Null
+          $include = @(
+            "FrameForgeOptimizer.exe",
+            "Optimize_Core.ps1",
+            "Restore_Core.ps1",
+            "RESTORE_DEFAULTS.bat",
+            "config.json",
+            "frameforge.ico",
+            "START_HERE_README.txt"
+          )
+          $toPack = @()
+          foreach ($n in $include) {
+            $p = Join-Path $src $n
+            if (Test-Path $p) { $toPack += $p }
+          }
+          Compress-Archive -Path $toPack -DestinationPath "release/FrameForge-Optimizer-Windows.zip" -Force
+
+      - name: Upload EXE ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FrameForge-Optimizer-Windows
+          path: release/FrameForge-Optimizer-Windows.zip
+          retention-days: 30
+
+      - name: Create GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/FrameForge-Optimizer-Windows.zip
